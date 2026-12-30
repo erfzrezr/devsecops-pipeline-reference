@@ -1,0 +1,18 @@
+rules:
+  - id: flask-json-skips-content-type
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This parses a JSON body without checking its Content-Type. A cross-site HTML form can
+      send text/plain without a CORS preflight, so the check is part of the CSRF defence.
+      Call request.get_json() with no force argument.
+    metadata:
+      category: security
+      cwe: "CWE-352: Cross-Site Request Forgery (CSRF)"
+      confidence: HIGH
+      references:
+        - https://flask.palletsprojects.com/en/stable/api/#flask.Request.get_json
+    pattern-either:
+      - pattern: flask.request.get_json(..., force=True, ...)
+      - pattern: json.loads(flask.request.data, ...)
+      - pattern: json.loads(flask.request.get_data(...), ...)

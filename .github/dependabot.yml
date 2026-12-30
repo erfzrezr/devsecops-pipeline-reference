@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule: {interval: monthly}
+    cooldown: {default-days: 7} # Give a hijacked release time to be noticed.
+    groups:
+      python: {patterns: ["*"]}
+  - package-ecosystem: docker
+    directory: /
+    schedule: {interval: monthly}
+    cooldown: {default-days: 7} # Give a hijacked release time to be noticed.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: monthly}
+    cooldown: {default-days: 7} # Give a hijacked release time to be noticed.
+    groups:
+      actions: {patterns: ["*"]}

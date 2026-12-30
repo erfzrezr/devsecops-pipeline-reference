@@ -1,0 +1,144 @@
+# The same stages as .github/workflows/security-pipeline.yml, for GitLab CI.
+# This is an equivalent for reference: it is schema-checked but not executed by this repository.
+# Image pins repeat ci/images.env because GitLab cannot read `image:` from a file;
+# tests/test_pipeline_pins.py fails if the two differ.
+
+stages: [test, scan, build, dast]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+variables:
+  SEMGREP_IMAGE: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 # yamllint disable-line rule:line-length
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f # yamllint disable-line rule:line-length
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # yamllint disable-line rule:line-length
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c # yamllint disable-line rule:line-length
+  HADOLINT_IMAGE: hadolint/hadolint:v2.19.0@sha256:bc75d960fda2b159d4cb351f4c0858bc96b0084ec2620de1dd64a8311f2aa202 # yamllint disable-line rule:line-length
+  TERRAFORM_IMAGE: hashicorp/terraform:1.17.3@sha256:6d6999dfef9c3b8c2e2b34bd13cd8c5f856b17565933d505c62add4893891a0f # yamllint disable-line rule:line-length
+
+default:
+  image: python:3.12-slim
+  interruptible: true
+
+unit-tests:
+  stage: test
+  script:
+    - python -m pip install --require-hashes -r requirements-dev.txt
+    - ruff check .
+    - ruff format --check .
+    - python -m pytest
+
+ansible-and-yaml-lint:
+  stage: test
+  script:
+    - python -m pip install --require-hashes -r requirements-ansible.txt
+    - yamllint --strict .
+    - ansible-playbook --syntax-check -i infra/ansible/inventory.example.yml infra/ansible/hardening.yml
+    - ansible-lint --offline --strict infra/ansible/hardening.yml
+
+terraform-validate:
+  stage: test
+  image: {name: $TERRAFORM_IMAGE, entrypoint: [""]}
+  script:
+    - terraform -chdir=infra/terraform fmt -check -diff
+    - terraform -chdir=infra/terraform init -backend=false -input=false
+    - terraform -chdir=infra/terraform validate
+
+sast:
+  stage: scan
+  image: $SEMGREP_IMAGE
+  script:
+    - semgrep --test --metrics=off --config .semgrep/json-content-type.yml .semgrep/json-content-type.py
+    - >-
+      semgrep scan --metrics=off --error
+      --config p/python --config p/flask --config p/owasp-top-ten --config .semgrep
+      --exclude .semgrep .
+
+secrets:
+  stage: scan
+  image: {name: $GITLEAKS_IMAGE, entrypoint: [""]}
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - gitleaks git --redact --verbose --exit-code 1 .
+
+dependencies:
+  stage: scan
+  script:
+    - python -m pip install --require-hashes -r requirements-dev.txt
+    - >-
+      pip-audit --require-hashes --disable-pip
+      -r requirements.txt -r requirements-dev.txt -r requirements-ansible.txt
+
+iac-scan:
+  stage: scan
+  image: {name: $TRIVY_IMAGE, entrypoint: [""]}
+  script:
+    - trivy config --severity HIGH,CRITICAL --exit-code 1 .
+
+# Skipped unless the project defines the token as a masked CI/CD variable.
+sonarqube:
+  stage: scan
+  image: {name: "sonarsource/sonar-scanner-cli:12", entrypoint: [""]}
+  variables:
+    GIT_DEPTH: 0
+  rules:
+    - if: $SONAR_TOKEN && $SONAR_HOST_URL
+  script:
+    - sonar-scanner
+
+snyk:
+  stage: scan
+  image: {name: "snyk/snyk:python-3.12", entrypoint: [""]}
+  rules:
+    - if: $SNYK_TOKEN
+  script:
+    - python -m pip install --require-hashes -r requirements.txt
+    - snyk test --file=requirements.txt --severity-threshold=high
+
+.docker:
+  image: docker:29-cli
+  services:
+    - docker:29-dind # Needs a runner that allows privileged services.
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: 1
+    DOCKER_CERT_PATH: /certs/client
+
+build-image:
+  extends: .docker
+  stage: build
+  script:
+    - docker run --rm -i "$HADOLINT_IMAGE" < Dockerfile
+    - docker compose build
+    - docker save deadline-api:local -o image.tar
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 day
+
+image-scan:
+  stage: dast
+  needs: [build-image]
+  image: {name: $TRIVY_IMAGE, entrypoint: [""]}
+  script:
+    - trivy image --input image.tar --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1
+
+zap-baseline:
+  extends: .docker
+  stage: dast
+  needs: [build-image, image-scan]
+  script:
+    - docker load -i image.tar
+    - docker compose up --detach --wait --no-build
+    - mkdir zap && cp .zap/rules.tsv zap/ && chmod -R a+rwX zap
+    - >-
+      docker run --rm --network deadline-api_default -v "$PWD/zap:/zap/wrk" "$ZAP_IMAGE"
+      zap-baseline.py -t http://api:8000/ -c rules.tsv -m 1 -r zap.html -J zap.json
+  after_script:
+    - docker compose logs
+  artifacts:
+    when: always
+    paths: [zap/zap.html, zap/zap.json]

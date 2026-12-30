@@ -1,0 +1,79 @@
+# SSH hardening and automatic security updates for an Ubuntu host.
+# Sample only: linted and syntax-checked in CI, never run against a host there.
+# Install a working SSH key for the admin account first: this disables password logins.
+- name: Harden an Ubuntu host
+  hosts: ubuntu
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Refuse to run on anything but Ubuntu
+      ansible.builtin.assert:
+        that: ansible_facts['distribution'] == 'Ubuntu'
+        fail_msg: This playbook is written for Ubuntu.
+
+    # With socket activation (Ubuntu 22.10 and later) this is missing until the first login,
+    # and `sshd -t` refuses to run without it.
+    - name: Create the sshd runtime directory
+      ansible.builtin.file:
+        path: /run/sshd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # sshd keeps the first value it reads, so this must sort before 50-cloud-init.conf.
+    - name: Install the SSH hardening drop-in
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-hardening.conf
+        owner: root
+        group: root
+        mode: "0600"
+        # A file sshd cannot parse is rejected before it is installed.
+        validate: /usr/sbin/sshd -t -f %s
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitEmptyPasswords no
+          X11Forwarding no
+          AllowAgentForwarding no
+          MaxAuthTries 3
+          LoginGraceTime 30
+          ClientAliveInterval 300
+          ClientAliveCountMax 2
+      notify: Reload SSH
+
+    - name: Install unattended-upgrades
+      ansible.builtin.apt:
+        name: unattended-upgrades
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable daily security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+
+    - name: Set the reboot policy for unattended upgrades
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/52unattended-upgrades-local
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          Unattended-Upgrade::Remove-Unused-Dependencies "true";
+          Unattended-Upgrade::Automatic-Reboot "true";
+          Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+
+  handlers:
+    - name: Reload SSH
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded

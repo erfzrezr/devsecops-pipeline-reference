@@ -1,0 +1,4 @@
+# Allow-list: only what the image needs ever reaches the build context.
+*
+!app.py
+!requirements.txt

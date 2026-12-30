@@ -1,0 +1,5 @@
+# Copy to inventory.yml and point it at a host you administer. 192.0.2.10 is a documentation address.
+ubuntu:
+  hosts:
+    server1:
+      ansible_host: 192.0.2.10

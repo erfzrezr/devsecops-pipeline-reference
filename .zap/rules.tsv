@@ -1,0 +1,4 @@
+# Rules not listed here keep the default action, WARN, and a WARN also fails the job.
+# 10049 reports every response either way: "Storable" without no-store, "Non-Storable" with it.
+# The service sends Cache-Control: no-store on purpose; tests/test_app.py checks that header.
+10049	IGNORE	(Storable and Non-Storable Content)
